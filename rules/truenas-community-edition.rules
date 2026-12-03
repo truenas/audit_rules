@@ -3,7 +3,8 @@
 ## Quiet PAM logging
 -A exclude,always -F msgtype=USER_START
 -A exclude,always -F msgtype=USER_END
--A exclude,always -F msgtype=USER_ACCT
+## Keep s3d's USER_ACCT records because they are S3 audit events.
+-A exclude,always -F msgtype=USER_ACCT -F exe!=/usr/bin/s3d
 -A exclude,always -F msgtype=CRED_REFR
 -A exclude,always -F msgtype=CRED_DISP
 -A exclude,always -F msgtype=CRED_ACQ
