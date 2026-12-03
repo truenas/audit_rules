@@ -4,25 +4,32 @@
 
 import argparse
 import asyncio
+import enum
 import logging
 import logging.handlers
 import os
 import signal
 import stat
+import time
 
 from collections import deque
 from middlewared.logger import (
     TNSyslogHandler, TNLog, DEFAULT_LOGFORMAT, AUDIT_HANDLER_LOGFILE, QFORMATTER
 )
+from middlewared.utils.entitlements import (
+    EntitlementFacts, LicenseFeature, check_entitlement,
+)
 from middlewared.utils.hardware import get_hardware_class
+from middlewared.utils.license import get_license
 import socket
 from queue import Queue
+from truenas_pylicensed import LicenseError, verify
 
 import truenas_auparse
 from truenas_audit_parse import (
     AuditEvent, audit_entry_to_json, classify_event,
 )
-from truenas_audit_parse.constants import AUDITD_LINE_SEPARATOR
+from truenas_audit_parse.constants import AUDITD_LINE_SEPARATOR, S3_OP_PREFIX
 
 
 DESCRIPTION = (
@@ -43,6 +50,24 @@ SYSLOG_IDENT = 'TNAUDIT_SYSTEM: '
 # routes on the program name, so they carry their own ident and land in
 # the S3 database once middleware registers the service.
 SYSLOG_IDENT_S3 = 'TNAUDIT_S3: '
+
+# Seconds between reads of the S3 audit license. Unlike the chassis, the
+# license can be installed or removed while the system is running.
+S3_LICENSE_RECHECK_INTERVAL = 60
+
+# verify() codes where the license daemon gave no answer about the license.
+LICENSE_NO_ANSWER = frozenset([
+    LicenseError.DAEMON_UNAVAILABLE,
+    LicenseError.DAEMON_ERROR,
+    LicenseError.INTERNAL_ERROR,
+])
+
+
+class AuditService(enum.IntFlag):
+    """The audited services whose events this handler ingests."""
+    SYSTEM = enum.auto()
+    S3 = enum.auto()
+
 
 # Bound each socket read so the daemon can flush libauparse's feed buffer when
 # the audit stream goes idle. libauparse holds some event types (single-record
@@ -237,10 +262,13 @@ class AuditdHandler:
         audis_sock: str,
         syslog_sock: str,
         recovery_file: str,
-        loop: asyncio.AbstractEventLoop
+        loop: asyncio.AbstractEventLoop,
+        *,
+        ingest: AuditService,
     ):
         self.exit = False
         self.loop = loop
+        self.ingest = ingest  # S3 is updated by __watch_s3_license()
         self.logger = None  # Audit event logger (writes JSON audit events)
         self.s3_logger = None  # Same, under the S3 service's ident
         self.syslog_handler = None
@@ -313,7 +341,9 @@ class AuditdHandler:
                 # Immediately emit events in the recovery file, under
                 # the ident of the service each belongs to — the file
                 # holds finished JSON, so the service is read back out
-                # of it rather than re-derived.
+                # of it rather than re-derived. Every event in it
+                # passed its service's ingest gate before it was
+                # saved, so the gates are not consulted again.
                 if '"svc": "S3"' in line:
                     self.s3_logger.critical(line)
                 else:
@@ -354,14 +384,20 @@ class AuditdHandler:
             diag_logger.warning("Audit event assembled without a msgid; dropping it")
             return
 
-        raw_lines = event.get('raw_lines', [])
         event_type = classify_event(event)
 
-        json_data = audit_entry_to_json(msgid, event_type, raw_lines, parsed=event)
+        # SYSTEM is gated on the hardware and S3 on its license; an event
+        # its service does not ingest here is dropped unformatted.
         if event_type == AuditEvent.S3:
-            self.s3_logger.critical(json_data)
+            service, logger = AuditService.S3, self.s3_logger
         else:
-            self.logger.critical(json_data)
+            service, logger = AuditService.SYSTEM, self.logger
+        if service not in self.ingest:
+            return
+
+        raw_lines = event.get('raw_lines', [])
+        json_data = audit_entry_to_json(msgid, event_type, raw_lines, parsed=event)
+        logger.critical(json_data)
 
     def __flush_auparse(self):
         """Flush libauparse's feed buffer, emitting any fully-assembled event.
@@ -385,6 +421,11 @@ class AuditdHandler:
             return
 
         if not decoded:
+            return
+
+        # Parse nothing that cannot be ingested. With only S3 ingested,
+        # every wanted record names its op=s3d: operation verbatim.
+        if not self.ingest or (self.ingest == AuditService.S3 and S3_OP_PREFIX not in decoded):
             return
 
         decoded = decoded.replace(AUDITD_LINE_SEPARATOR, ' ')
@@ -421,17 +462,30 @@ class AuditdHandler:
         self.loop.add_signal_handler(signal.SIGTERM, self.terminate)
         self.loop.add_signal_handler(signal.SIGINT, self.terminate)
 
+    async def __watch_s3_license(self) -> None:
+        """Re-read the S3 audit license; a read with no answer keeps the last one."""
+        while True:
+            await asyncio.sleep(S3_LICENSE_RECHECK_INTERVAL)
+            licensed = await self.loop.run_in_executor(None, _s3_audit_licensed)
+            if licensed is not None and licensed != (AuditService.S3 in self.ingest):
+                self.ingest ^= AuditService.S3
+                diag_logger.info("S3 audit license changed. Ingesting S3 audit events: %r.", licensed)
+
     async def run(self):
         diag_logger.info("Starting audit handler main loop")
         await self.__setup_reader()
         self.__setup_signal_handlers()
         diag_logger.info("Audit handler ready (audispd=%r, syslog=%r)", self.audis_path, self.syslog_path)
 
-        # The auditd systemd unit upholds this script and
-        # so exit run loop if we get EOF. When auditd comes
-        # back it will start this script back up.
-        while self.audis_reader is not None and not self.audis_reader.at_eof():
-            await self.handle_auditd_msg()
+        license_watch = self.loop.create_task(self.__watch_s3_license())
+        try:
+            # The auditd systemd unit upholds this script and
+            # so exit run loop if we get EOF. When auditd comes
+            # back it will start this script back up.
+            while self.audis_reader is not None and not self.audis_reader.at_eof():
+                await self.handle_auditd_msg()
+        finally:
+            license_watch.cancel()
 
         diag_logger.warning("EOF received from audispd socket, stopping main loop")
 
@@ -445,11 +499,11 @@ class AuditdHandler:
         await self.loop.run_in_executor(None, self.__write_recovery_file)
 
 
-def _should_handle_audit_events() -> bool:
+def _should_ingest_system_events() -> bool:
     """
-    Kernel audit events are only ingested into the audit database on iX
-    hardware, excluding Minis. This reads the chassis rather than the license,
-    so no answer here depends on middlewared or the license daemon being up.
+    SYSTEM events are tied to TrueNAS hardware. This reads the chassis rather
+    than the license, so no answer here depends on middlewared or the license
+    daemon being up.
 
     A detection failure is deliberately treated as "yes": an audit trail that
     is silently missing is worse than one collected on a machine that did not
@@ -459,7 +513,7 @@ def _should_handle_audit_events() -> bool:
         hardware_class = get_hardware_class()
     except Exception:
         diag_logger.exception(
-            "Hardware detection failed. Handling audit events regardless."
+            "Hardware detection failed. Ingesting SYSTEM audit events regardless."
         )
         return True
 
@@ -470,19 +524,49 @@ def _should_handle_audit_events() -> bool:
     return hardware_class.is_appliance
 
 
-def _idle_forever() -> None:
+def _s3_audit_licensed() -> bool | None:
     """
-    Block without exiting on hardware that does not ingest audit events.
+    Whether this system is entitled to S3 auditing, by the same entitlement
+    middleware checks before it lets s3d audit anything. None when that
+    cannot be told.
+
+    Unlike middleware's check, a license daemon that does not answer is not
+    read as "unlicensed": the daemon restarts on failure, and dropping S3's
+    trail over that window would silently lose events s3d was licensed to
+    write.
+    """
+    try:
+        status = verify()
+        if status.code in LICENSE_NO_ANSWER:
+            diag_logger.debug("License daemon did not answer: %s", status.error)
+            return None
+
+        facts = EntitlementFacts(
+            hardware_class=get_hardware_class(),
+            license=get_license(status),
+        )
+        return check_entitlement(LicenseFeature.S3_AUDIT, facts).entitled
+    except Exception:
+        diag_logger.debug("Could not read the S3 audit license.", exc_info=True)
+        return None
+
+
+def _wait_for_s3_audit_license() -> None:
+    """
+    Block on hardware that does not ingest SYSTEM events until S3 auditing
+    is licensed, as until then there is nothing here to ingest. Only a yes
+    from the license daemon ends the wait, since s3d audits nothing until
+    the daemon has given middleware that same yes.
 
     The auditd unit upholds this service, so exiting would simply have systemd
-    restart us immediately, in a tight loop. Nothing is polled because the
-    chassis cannot change while the system is running.
+    restart us immediately, in a tight loop.
     """
     diag_logger.info(
-        "Not appliance hardware — kernel audit event handling is disabled."
+        "Not appliance hardware — SYSTEM audit events are not ingested. "
+        "S3 audit events are ingested once S3 auditing is licensed."
     )
-    while True:
-        signal.pause()
+    while not _s3_audit_licensed():
+        time.sleep(S3_LICENSE_RECHECK_INTERVAL)
 
 
 def __process_args() -> argparse.Namespace:
@@ -524,15 +608,25 @@ def main():
     # Set up module-level diagnostic logger before creating handler
     setup_diagnostic_logger()
 
-    if not _should_handle_audit_events():
-        _idle_forever()
+    if _should_ingest_system_events():
+        ingest = AuditService.SYSTEM
+        # Running regardless, so a license read with no answer counts as
+        # licensed until __watch_s3_license() gets one.
+        if _s3_audit_licensed() is not False:
+            ingest |= AuditService.S3
+    else:
+        _wait_for_s3_audit_license()
+        ingest = AuditService.S3
+
+    diag_logger.info("Ingesting audit events for: %s", ingest.name)
 
     loop = asyncio.new_event_loop()
     handler = AuditdHandler(
         args.audit_socket,
         args.syslog_socket,
         args.recovery_file,
-        loop
+        loop,
+        ingest=ingest,
     )
     diag_logger.info("TrueNAS audit handler starting (pid=%d)", os.getpid())
     diag_logger.info(
